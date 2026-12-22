@@ -1,7 +1,9 @@
-import {connect,makeResults,verified,google,signOut,node,validSessionId,labSettings,pageUrl,browserStorageRead,browserStorageWrite,say,friendly} from './lab-common.js';
+import {connect,makeResults,verified,google,signOut,node,validSessionId,sessionBlindCodes,labSettings,pageUrl,browserStorageRead,browserStorageWrite,say,friendly} from './lab-common.js';
 const $=id=>document.getElementById(id);
 const s={services:null,user:null,session:'',sessions:[],fetching:false,emailConfirm:false};
-const requested=new URL(location.href).searchParams.get('cata');
+const urlQuery=new URL(location.href).searchParams;
+const requested=urlQuery.has('cata')?(urlQuery.get('cata')||'!'):null;
+const linkedUnavailable=()=>say('This link does not point to an open cupping. Ask the organizer or view all open cuppings.','Este enlace no lleva a una cata abierta. Consulta al organizador o mira todas las catas abiertas.');
 const emailKey='ghost-lab-email-link-v1';
 const copy=(el,en,es)=>{$(el).textContent=say(en,es)};
 const visibility=(el,visible)=>{$(el).hidden=!visible};
@@ -25,6 +27,17 @@ function chrome(){
 }
 function syncPanels(){
  const ready=!!s.services, signed=!!s.user, ok=verified(s.user), inSession=ok&&!!s.session;
+ const chosen=s.sessions.find(row=>row.id===s.session);
+ visibility('lab-session-field',!requested);
+ visibility('lab-all-sessions',!!requested);
+ visibility('lab-current-cata',inSession);
+ copy('lab-all-sessions','View all open cuppings','Ver todas las catas abiertas');
+ copy('lab-current-kicker','Current cupping','Cata actual');
+ copy('lab-current-log','Open tasting notebook','Abrir cuaderno de cata');
+ $('lab-current-title').textContent=chosen?chosen.title+' · '+chosen.date:'';
+ if(chosen?.blindCodes)copy('lab-session-notice','Blind cupping: follow the code on each cup.','Cata a ciegas: sigue el código de cada taza.');
+ else if(chosen)copy('lab-session-notice','Use the same coffee name as the organizer.','Usa el mismo nombre del café que indique el organizador.');
+ else $('lab-session-notice').textContent='';
  visibility('lab-choices',ready&&!signed);visibility('lab-out',ready&&signed);visibility('lab-verification',ready&&signed&&!ok);
  visibility('lab-sessions',ready&&ok);visibility('lab-link-form',ready&&!signed&&labSettings.enableEmailLink);
  visibility('main',inSession);visibility('lab-footer',inSession);
@@ -41,21 +54,28 @@ async function loadSessions(){
  const uid=s.user.uid,epoch=++gateEpoch,{d,db}=s.services;
  s.fetching=true;renderSessions();
  try{
-  const query=db.query(db.collection(d,'labSessions'),db.where('state','==','open'),db.limit(100));
-  const snapshot=await db.getDocsFromServer(query);
+  let refs;
+  if(requested){
+    if(!validSessionId(requested)){s.sessions=[];selectSession('');message(linkedUnavailable());return}
+    const only=await db.getDocFromServer(db.doc(d,'labSessions',requested));
+    refs=only.exists()?[only]:[];
+  }else{
+    const query=db.query(db.collection(d,'labSessions'),db.where('state','==','open'),db.limit(100));
+    refs=(await db.getDocsFromServer(query)).docs;
+  }
   if(epoch!==gateEpoch||s.user?.uid!==uid)return;
-  s.sessions=snapshot.docs.map(doc=>({id:doc.id,...doc.data()})).filter(row=>validSessionId(row.id)).sort((a,b)=>String(b.date).localeCompare(String(a.date))||(a.number-b.number));
-  const preferred=[s.session,requested,s.sessions.length===1?s.sessions[0].id:''].find(id=>s.sessions.some(row=>row.id===id))||'';
+  s.sessions=refs.map(doc=>({...doc.data(),id:doc.id})).filter(row=>validSessionId(row.id)&&row.state==='open'&&sessionBlindCodes(row)?.length!==0).sort((a,b)=>String(b.date).localeCompare(String(a.date))||(a.number-b.number));
+  const preferred=requested?(s.sessions[0]?.id||''):s.sessions.some(row=>row.id===s.session)?s.session:'';
   selectSession(preferred);
-  message(s.sessions.length?'':say('No cupping session is open yet. Refresh when the organizer starts it.','Todavía no hay una cata abierta. Actualiza cuando el organizador la inicie.'));
- }catch(e){if(epoch===gateEpoch){s.sessions=[];selectSession('');message(friendly(e))}}
+  message(s.sessions.length?'':requested?linkedUnavailable():say('No cupping session is open yet. Refresh when the organizer starts it.','Todavía no hay una cata abierta. Actualiza cuando el organizador la inicie.'));
+ }catch(e){if(epoch===gateEpoch){s.sessions=[];selectSession('');message(requested&&e?.code==='permission-denied'?linkedUnavailable():friendly(e))}}
  finally{if(epoch===gateEpoch){s.fetching=false;renderSessions();syncPanels()}}
 }
 function selectSession(id){
  const allowed=verified(s.user)&&s.sessions.some(row=>row.id===id)?id:'';
  if(allowed!==s.session){sentDraft='';lastResult='';receiptId=''}
  s.session=allowed;syncPanels();renderSessions();
- if(allowed)window.ghostLab.open(s.user.uid,allowed);else window.ghostLab.close();
+ if(allowed)window.ghostLab.open(s.user.uid,allowed,{blindCodes:sessionBlindCodes(s.sessions.find(row=>row.id===allowed))});else window.ghostLab.close();
 }
 async function authState(user){
  gateEpoch++;s.user=user;s.sessions=[];selectSession('');syncPanels();
@@ -126,10 +146,13 @@ async function finishLink(email){
 async function submit(){
  if(sending||!verified(s.user)||!s.session)return;
  let payload;
- try{payload=makeResults(window.ghostLab.notes(),s.user,s.session)}
+ const current=s.sessions.find(row=>row.id===s.session);
+ if(!current||current.state!=='open')return;
+ const b=sessionBlindCodes(current);
+ try{payload=makeResults(window.ghostLab.notes(),s.user,s.session,b?{blindCodes:b}:{})}
  catch(e){$('lab-submit-status').textContent=(e?.message==='name'?say('Every filled sample needs a coffee name before submitting.','Pon un nombre de café en cada muestra diligenciada antes de enviar.'):say('Check your sample ratings and try again.','Revisa las valoraciones de las muestras y vuelve a intentar.'));return}
  const result=$('lab-submit-status');
- if(!payload.length){result.textContent=say('Add at least one named sample.','Agrega al menos una muestra con nombre.');return}
+ if(!payload.length){result.textContent=b?say('Add notes or a rating for at least one coded sample.','Agrega notas o una valoración a por lo menos una muestra con código.'):say('Add at least one named sample.','Agrega al menos una muestra con nombre.');return}
  const attempt=JSON.stringify(payload),uid=s.user.uid,session=s.session;
  if(attempt===sentDraft){result.textContent=lastResult;return}
  sending=true;$('lab-submit').disabled=true;result.textContent=say('Sending…','Enviando…');
